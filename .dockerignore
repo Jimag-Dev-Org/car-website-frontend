@@ -2,6 +2,8 @@
 .env.*
 .aws/
 .git/
+.github/
 node_modules/
-dist/
 .next/
+npm-debug.log
+README.md

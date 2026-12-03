@@ -3,21 +3,15 @@
 import { useState } from 'react';
 import { presignUpload, registerImage } from '../../../../../lib/api';
 
+// Uploads go straight from the browser to S3 with a presigned URL — the bytes
+// never pass through this app or through inventory-svc. Reads come back through
+// CloudFront, since the bucket itself blocks all public access.
+//
+// Previously gated behind NEXT_PUBLIC_ENABLE_LOCAL_UPLOADS, which meant a
+// freshly created listing had no route to add photos at all.
 export default function UploadImages({ params }: { params: { id: string } }) {
-  // ✅ Hooks at the top, always called
   const [status, setStatus] = useState<string>('');
-
-  const enabled = process.env.NEXT_PUBLIC_ENABLE_LOCAL_UPLOADS === 'true';
-
-  if (!enabled) {
-    // ⛔️ Early return is fine *after* hooks are declared
-    return (
-      <main style={{ padding: 24 }}>
-        <h1>Uploads disabled</h1>
-        <p>Set NEXT_PUBLIC_ENABLE_LOCAL_UPLOADS=true in .env.local to enable this page.</p>
-      </main>
-    );
-  }
+  const [done, setDone] = useState(false);
 
   async function onFiles(e: React.ChangeEvent<HTMLInputElement>) {
     const files = e.target.files;
@@ -41,16 +35,22 @@ export default function UploadImages({ params }: { params: { id: string } }) {
         return;
       }
     }
-    setStatus('Done. Reload the car detail page to see images.');
+    setStatus('Done.');
+    setDone(true);
   }
 
   return (
     <main style={{ padding: 24, maxWidth: 720, margin: '0 auto' }}>
-      <h1>Upload images for car {params.id}</h1>
+      <h1>Photos</h1>
+      <p style={{ color: '#666' }}>Listing {params.id}</p>
+
       <input type="file" multiple accept="image/*" onChange={onFiles} />
-      <p style={{ marginTop: 12 }}>{status}</p>
-      <p style={{ marginTop: 8 }}>
-        <a href={`/cars/${params.id}`}>→ View car</a>
+      <p style={{ marginTop: 12 }} role="status">{status}</p>
+
+      <p style={{ marginTop: 16 }}>
+        <a href={`/cars/${params.id}`}>
+          {done ? '→ View the listing' : '→ Skip for now'}
+        </a>
       </p>
     </main>
   );

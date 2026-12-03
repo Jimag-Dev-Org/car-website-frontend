@@ -1,9 +1,10 @@
 import { notFound } from 'next/navigation';
 import { getCar, dollars, getCarImages, imgUrl } from '../../../lib/api';
+import { observed } from '../../../lib/metrics';
 
 export default async function CarDetail({ params }: { params: { id: string } }) {
   const [car, images] = await Promise.all([
-    getCar(params.id),
+    observed('/cars/:id', () => getCar(params.id)),
     getCarImages(params.id),
   ]);
 
@@ -46,6 +47,9 @@ export default async function CarDetail({ params }: { params: { id: string } }) 
         {car.condition && <li>Condition: {car.condition}</li>}
       </ul>
       {car.description && <p style={{ marginTop: 12 }}>{car.description}</p>}
+      <p style={{ marginTop: 24 }}>
+        <a href={`/admin/cars/${params.id}/images`}>Edit photos</a>
+      </p>
     </main>
   );
 }

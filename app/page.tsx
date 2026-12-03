@@ -1,5 +1,6 @@
 // app/page.tsx
 import { getCars, dollars } from '../lib/api';
+import { observed } from '../lib/metrics';
 
 type Props = { searchParams: { [k: string]: string | string[] | undefined } };
 
@@ -36,17 +37,19 @@ export default async function Home({ searchParams }: Props) {
   const pageSize = Number(searchParams.pageSize ?? 12);
 
   // Fetch list with filters/sort/pagination
-  const data = await getCars({
-    make: searchParams.make as string | undefined,
-    model: searchParams.model as string | undefined,
-    yearMin: searchParams.yearMin ? Number(searchParams.yearMin) : undefined,
-    yearMax: searchParams.yearMax ? Number(searchParams.yearMax) : undefined,
-    priceMin: searchParams.priceMin ? Number(searchParams.priceMin) : undefined,
-    priceMax: searchParams.priceMax ? Number(searchParams.priceMax) : undefined,
-    mileageMax: searchParams.mileageMax ? Number(searchParams.mileageMax) : undefined,
-    sort: (searchParams.sort as string) || 'newest',
-    page, pageSize,
-  });
+  const data = await observed('/', () =>
+    getCars({
+      make: searchParams.make as string | undefined,
+      model: searchParams.model as string | undefined,
+      yearMin: searchParams.yearMin ? Number(searchParams.yearMin) : undefined,
+      yearMax: searchParams.yearMax ? Number(searchParams.yearMax) : undefined,
+      priceMin: searchParams.priceMin ? Number(searchParams.priceMin) : undefined,
+      priceMax: searchParams.priceMax ? Number(searchParams.priceMax) : undefined,
+      mileageMax: searchParams.mileageMax ? Number(searchParams.mileageMax) : undefined,
+      sort: (searchParams.sort as string) || 'newest',
+      page, pageSize,
+    }),
+  );
 
   const totalPages = Math.max(1, Math.ceil(data.total / data.pageSize));
 
