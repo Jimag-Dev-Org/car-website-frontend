@@ -2,10 +2,11 @@
 import { getCars, dollars } from '../lib/api';
 import { observed } from '../lib/metrics';
 
-type Props = { searchParams: { [k: string]: string | string[] | undefined } };
+type SearchParams = { [k: string]: string | string[] | undefined };
+type Props = { searchParams: Promise<SearchParams> };
 
 // Build a link with updated query params (keeps existing filters)
-function linkFor(params: Record<string, any>) {
+function linkFor(params: Record<string, unknown>) {
   const s = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null && v !== '') s.append(k, String(v));
@@ -13,25 +14,9 @@ function linkFor(params: Record<string, any>) {
   return `/?${s.toString()}`;
 }
 
-// Helper to fetch the first image URL for a car (server-side)
-// Uses your API + NEXT_PUBLIC_S3_PUBLIC_BASE to construct a public URL
-async function getCoverUrl(carId: string): Promise<string | null> {
-  const API_BASE = process.env.NEXT_PUBLIC_API_BASE || 'http://localhost:3001/api';
-  const PUBLIC_IMAGE_BASE = process.env.NEXT_PUBLIC_S3_PUBLIC_BASE;
-
-  try {
-    const res = await fetch(`${API_BASE}/cars/${carId}/images`, { cache: 'no-store' });
-    if (!res.ok) return null;
-    const imgs: { s3KeyOriginal: string }[] = await res.json();
-    if (!imgs.length || !PUBLIC_IMAGE_BASE) return null;
-    return `${PUBLIC_IMAGE_BASE}/${imgs[0].s3KeyOriginal}`;
-  } catch {
-    return null;
-  }
-}
-
-export default async function Home({ searchParams }: Props) {
-  const title = process.env.NEXT_PUBLIC_SITE_NAME || 'Jimag Autos Marketplace';
+export default async function Home(props: Props) {
+  const searchParams = await props.searchParams;
+  const title = process.env.SITE_NAME ?? 'Jimag Autos Marketplace';
 
   const page = Number(searchParams.page ?? 1);
   const pageSize = Number(searchParams.pageSize ?? 12);
@@ -53,13 +38,8 @@ export default async function Home({ searchParams }: Props) {
 
   const totalPages = Math.max(1, Math.ceil(data.total / data.pageSize));
 
-  // Preload a cover image URL (if any) for each car — do this BEFORE rendering
-  const cards = await Promise.all(
-    data.items.map(async (c) => {
-      const cover = await getCoverUrl(c.id);
-      return { car: c, cover };
-    })
-  );
+  // The list response already carries each car's first image, CDN URL included.
+  const cards = data.items.map((car) => ({ car, cover: car.primaryImageUrl }));
 
   return (
     <main style={{ padding: 24, maxWidth: 1100, margin: '0 auto' }}>

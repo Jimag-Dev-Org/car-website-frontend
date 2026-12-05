@@ -1,5 +1,6 @@
 // app/cars/[id]/not-found.tsx
 
+import Link from 'next/link';
 export default function CarNotFound() {
   return (
     <main style={{ padding: 24, maxWidth: 600, margin: '0 auto', textAlign: 'center' }}>
@@ -7,9 +8,9 @@ export default function CarNotFound() {
       <p style={{ marginBottom: 20 }}>
         We couldn&apos;t find the car you were looking for. It may have been removed or the URL is incorrect.
       </p>
-      <a href="/" style={{ textDecoration: 'none', fontWeight: 600 }}>
+      <Link href="/" style={{ textDecoration: 'none', fontWeight: 600 }}>
         ← Back to all cars
-      </a>
+      </Link>
     </main>
   );
 }
