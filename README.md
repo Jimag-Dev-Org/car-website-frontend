@@ -1,59 +1,39 @@
-
 # car-website-frontend (Jimag Autos Marketplace)
 
-Next.js (App Router) frontend for Jimag Autos Marketplace. Renders public car listings, car detail pages, and a dev-only admin image upload page.
+Next.js 16 (App Router) on Node 24. Public listing and detail pages, plus admin pages that only exist in dev for now.
 
-- Stack: **Next.js 14**, **TypeScript**, **React**
-- Talks to: `inventory-svc` REST API
-- Deployed as a separate service (e.g., to AWS EKS or a managed frontend host)
+## Routes
 
----
+- `/`: listings with filters, sort and pagination. Cover photos come from the API's `primaryImageUrl`.
+- `/cars/[id]`: detail page and gallery.
+- `/admin/cars/new`, `/admin/cars/[id]/images`: **404 unless `ADMIN_ENABLED=true`**. In v0.2.0 they move behind Cognito sign-in.
+- `/api/healthz`, `/api/metrics`: probes and Prometheus. The Ingress sends public `/api` to inventory-svc, so these are reachable only inside the cluster.
 
-## 1. Responsibilities
+## Configuration
 
-- Public UI for browsing cars (filters, sorting, pagination).
-- Car detail page with images and metadata.
-- Dev/admin image upload UI for attaching photos to cars.
-- Client-side integration with:
-  - `inventory-svc` (`/api/cars`, `/api/cars/:id`, etc.)
-  - S3 image URLs (via `NEXT_PUBLIC_IMAGE_BASE_URL`).
+Runtime env only. There are no `NEXT_PUBLIC_*` values, so the same image runs in dev and prod.
 
----
+| Variable | Purpose |
+| --- | --- |
+| `INTERNAL_API_BASE` | Server-side API URL (cluster DNS), e.g. `http://inventory-svc/api` |
+| `IMAGE_ORIGIN` | CDN origin, allowed in the CSP `img-src` |
+| `SITE_NAME` | Page title |
+| `ADMIN_ENABLED`, `UPLOAD_ORIGIN` | Dev only: admin pages, and the S3 origin the browser uploads to |
 
-## 2. Routes
+The browser always calls the same-origin `/api`.
 
-App Router structure (high-level):
+## Security
 
-- `/`
-  - Home page with:
-    - Filters (make, model, price, mileage, etc.)
-    - Pagination
-  - Uses `GET /api/cars` from `inventory-svc`.
+`proxy.ts` sets a strict Content Security Policy with a new nonce on every request, so only scripts Next.js rendered can run. `next.config.js` adds HSTS, `X-Frame-Options: DENY`, nosniff, and referrer and permissions policies.
+Inline style *attributes* are allowed (`style-src-attr`) because React renders `style={{}}`; inline scripts are not.
 
-- `/cars/[id]`
-  - Car detail page.
-  - Uses `GET /api/cars/:id` and `GET /api/cars/:id/images`.
+## Running locally
 
-- `/admin/cars/[id]/images` (dev-only)
-  - Admin/dev tool for uploading images for a given car.
-  - Flow:
-    1. Call `POST /api/uploads/presign` to get a presigned S3 URL.
-    2. Upload file directly to S3.
-    3. Call `POST /api/cars/:id/images` to register image metadata.
+```bash
+nvm use && npm ci
+INTERNAL_API_BASE=http://localhost:3001/api ADMIN_ENABLED=true npm run dev
+```
 
----
+## Pipeline
 
-## 3. Configuration & Environment Variables
-
-### 3.1. `.env.local` / `.env.example`
-
-Next.js uses environment variables (with `NEXT_PUBLIC_` prefix for values that are exposed to the browser).
-
-This repo should contain a **`.env.example`** file with placeholders:
-
-```env
-# Base URL where the backend API is reachable
-NEXT_PUBLIC_API_BASE_URL=http://localhost:3001
-
-# Base URL for images (LocalStack S3 in dev; S3/CloudFront in prod)
-NEXT_PUBLIC_IMAGE_BASE_URL=http://localhost:4566/jimag-autos-images
+Same trunk-based flow as inventory-svc: PR checks, build, Trivy (blocking), and a container smoke test. On merge to main: push `sha-<commit>`, sign, SBOM, then auto-deploy to dev through a GitOps PR. A release tags the same digest and opens a prod PR that needs approval. Details and required repo settings are in the inventory-svc README.

@@ -1,0 +1,252 @@
+name: pipeline
+
+# Trunk-based: every PR is checked and scanned; every merge to main builds ONE
+# image, signs it and deploys it to dev. A release (release-please) tags that
+# same digest and opens a prod PR. Nothing is ever rebuilt for prod.
+#
+# Repository settings this needs (Settings -> Secrets and variables -> Actions):
+#   vars.AWS_REGION, vars.AWS_ACCOUNT_ID, vars.ECR_PUSH_ROLE_ARN
+#   vars.GITOPS_APP_ID, secrets.GITOPS_APP_PRIVATE_KEY  (GitHub App, see README)
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Cancel superseded PR runs, never a main run: that could skip a deploy.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  APP: car-website-frontend
+  REGISTRY: ${{ vars.AWS_ACCOUNT_ID }}.dkr.ecr.${{ vars.AWS_REGION }}.amazonaws.com
+  # Scanner runs as a digest-pinned container, not a third-party Action.
+  TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+
+jobs:
+  pr-title:
+    # Squash merges make the PR title the commit message, and release-please
+    # reads commit messages to pick the next version.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Conventional commit title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          if ! printf '%s' "$TITLE" | grep -Eq '^(feat|fix|perf|refactor|docs|test|build|ci|chore|revert)(\([a-z0-9-]+\))?!?: .+'; then
+            echo "::error::PR title must be a conventional commit, e.g. 'feat(cars): add seller filter'"
+            exit 1
+          fi
+
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      # Blocks on known HIGH/CRITICAL advisories in runtime dependencies.
+      - run: npm audit --omit=dev --audit-level=high
+
+  image:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write   # OIDC: AWS credentials and keyless signing
+    outputs:
+      app_digest: ${{ steps.push.outputs.app_digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build image
+        run: |
+          docker buildx build --load \
+            --build-arg APP_VERSION="$(jq -r .version package.json)" --build-arg GIT_SHA="$GITHUB_SHA" \
+            --cache-from type=gha --cache-to type=gha,mode=max \
+            -t "local/$APP:ci" .
+
+      # No unit tests yet, so prove the built image actually serves, under the
+      # same lockdown as the pod, with the security headers in place.
+      - name: Smoke test the container
+        run: |
+          docker run -d --name smoke -p 3000:3000 --read-only --tmpfs /tmp \
+            --tmpfs /app/.next/cache:uid=1000 --cap-drop ALL "local/$APP:ci"
+          for _ in $(seq 1 20); do curl -fs localhost:3000/api/healthz >/dev/null && break; sleep 1; done
+          curl -fs localhost:3000/api/healthz
+          curl -sI localhost:3000/admin/cars/new | head -1 | grep -q 404
+          curl -sI localhost:3000/api/healthz | grep -qi '^strict-transport-security'
+          docker rm -f smoke
+
+      # Blocking: a fixable HIGH or CRITICAL fails the build. Accepted risks go
+      # in .trivyignore with a reason, so they are reviewed in a PR.
+      - name: Scan images (Trivy)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.trivyignore:/.trivyignore:ro" "$TRIVY_IMAGE" image \
+            --ignorefile /.trivyignore --severity HIGH,CRITICAL --ignore-unfixed \
+            --exit-code 1 --no-progress "local/$APP:ci"
+
+      - if: github.event_name == 'push'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - if: github.event_name == 'push'
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      # Push the exact images that were scanned. The tag is the commit, so
+      # every image traces back to one reviewed change. Tags are immutable.
+      - name: Push
+        id: push
+        if: github.event_name == 'push'
+        run: |
+          ref="$REGISTRY/$APP:sha-$GITHUB_SHA"
+          docker tag "local/$APP:ci" "$ref"
+          docker push "$ref"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$ref" | cut -d@ -f2)
+          echo "app_digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "$APP@$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      - if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # Keyless signing: the certificate binds the image digest to this repo
+      # and workflow via GitHub's OIDC identity, so the cluster can refuse any
+      # image this pipeline didn't produce. Private-repo alternative: a KMS key
+      # (cosign sign --key awskms:///alias/jimag-cosign).
+      - name: Sign and attach SBOM
+        if: github.event_name == 'push'
+        env:
+          APP_DIGEST: ${{ steps.push.outputs.app_digest }}
+        run: |
+          ref="$REGISTRY/$APP@$APP_DIGEST"
+          # SBOM from the local copy: same image, and the scanner container
+          # has no AWS credentials to read ECR.
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock "$TRIVY_IMAGE" \
+            image --format cyclonedx --quiet "local/$APP:ci" > sbom.json
+          cosign sign --yes "$ref"
+          cosign attest --yes --type cyclonedx --predicate sbom.json "$ref"
+
+  deploy-dev:
+    # Dev follows main automatically, through a GitOps PR that auto-merges.
+    # The audit trail is the PR, not a direct push.
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          repositories: Jimag-GitOps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/Jimag-GitOps
+          token: ${{ steps.token.outputs.token }}
+          path: gitops
+      - name: Point dev at the new digests
+        working-directory: gitops/apps/frontend/overlays/dev
+        env:
+          APP_DIGEST: ${{ needs.image.outputs.app_digest }}
+        run: kustomize edit set image "$APP=$REGISTRY/$APP@$APP_DIGEST"
+      - id: pr
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.token.outputs.token }}
+          path: gitops
+          branch: deploy/dev/${{ env.APP }}
+          commit-message: "deploy(dev): ${{ env.APP }} sha-${{ github.sha }}"
+          title: "deploy(dev): ${{ env.APP }} ${{ github.sha }}"
+          body: |
+            Automated: `${{ github.repository }}@${{ github.sha }}` merged to main.
+            Image `${{ needs.image.outputs.app_digest }}`.
+      - if: steps.pr.outputs.pull-request-number
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: gh pr merge --repo "$GITHUB_REPOSITORY_OWNER/Jimag-GitOps" --squash --auto "$PR"
+
+  release:
+    # release-please keeps a Release PR open with the changelog. Merging it
+    # tags vX.Y.Z on main; this job then gives the already-built image that
+    # version tag and asks for prod through a PR that needs approval.
+    needs: image
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      id-token: write
+    steps:
+      - id: rp
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+      - if: steps.rp.outputs.release_created
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # Adds the version tag to the existing manifest: same digest, no rebuild.
+      - name: Tag the tested images with the version
+        if: steps.rp.outputs.release_created
+        env:
+          VERSION: ${{ steps.rp.outputs.version }}
+        run: |
+          manifest=$(aws ecr batch-get-image --repository-name "$APP" \
+            --image-ids imageTag="sha-$GITHUB_SHA" --query 'images[0].imageManifest' --output text)
+          aws ecr put-image --repository-name "$APP" --image-tag "$VERSION" \
+            --image-manifest "$manifest" >/dev/null
+
+      - if: steps.rp.outputs.release_created
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: token
+        with:
+          app-id: ${{ vars.GITOPS_APP_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          repositories: Jimag-GitOps
+      - if: steps.rp.outputs.release_created
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/Jimag-GitOps
+          token: ${{ steps.token.outputs.token }}
+          path: gitops
+      - name: Point prod at the released digests
+        if: steps.rp.outputs.release_created
+        working-directory: gitops/apps/frontend/overlays/prod
+        env:
+          APP_DIGEST: ${{ needs.image.outputs.app_digest }}
+        run: kustomize edit set image "$APP=$REGISTRY/$APP@$APP_DIGEST"
+      # Not auto-merged: approving this PR IS the production change approval.
+      - if: steps.rp.outputs.release_created
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        with:
+          token: ${{ steps.token.outputs.token }}
+          path: gitops
+          branch: release/prod/${{ env.APP }}-${{ steps.rp.outputs.tag_name }}
+          commit-message: "release(prod): ${{ env.APP }} ${{ steps.rp.outputs.tag_name }}"
+          title: "release(prod): ${{ env.APP }} ${{ steps.rp.outputs.tag_name }}"
+          body: |
+            Promotes the image dev has been running since `${{ github.sha }}`. Not rebuilt.
+
+            Release notes: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ steps.rp.outputs.tag_name }}
+            Image `${{ needs.image.outputs.app_digest }}`.
+
+            Rollback: revert this PR.
